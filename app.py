@@ -142,11 +142,15 @@ def _parse_item(item):
     return title, summary, ts
 
 
+news_errors = []
+
+
 def news_score(ticker):
     """Recency-weighted VADER score of recent headlines, in [-1, 1]."""
     try:
         items = yf.Ticker(ticker).news or []
-    except Exception:
+    except Exception as e:
+        news_errors.append(repr(e))
         return None
     now = time.time()
     num = den = 0.0
@@ -234,9 +238,12 @@ def refresh():
             set_stage(f"Reading headlines ({done[0]}/{n_total})")
         return r
 
+    news_errors.clear()
     set_stage(f"Reading headlines (0/{n_total})")
     with ThreadPoolExecutor(NEWS_WORKERS) as ex:
         news = dict(zip(tickers, ex.map(work, tickers)))
+    got = sum(1 for v in news.values() if v)
+    log(f"Headlines found for {got} of {n_total} stocks; {len(news_errors)} request errors. First: {news_errors[:1]}")
     publish(build_rows(tickers, universe, mom, news, mkt_r5), market, partial=False)
 
 
@@ -270,7 +277,29 @@ def index():
     return send_from_directory(app.static_folder, "index.html")
 
 
-threading.Thread(target=loop, daemon=True).start()   # also runs under gunicorn
+_started_pid = None
+_start_lock = threading.Lock()
+
+
+def ensure_started():
+    """Start the refresh thread in THIS process. Gunicorn can import the app in its
+    master process and then fork workers, and threads do not survive a fork."""
+    global _started_pid
+    pid = os.getpid()
+    if _started_pid == pid:
+        return
+    with _start_lock:
+        if _started_pid != pid:
+            _started_pid = pid
+            threading.Thread(target=loop, daemon=True).start()
+            log("Refresh thread started in process", pid)
+
+
+@app.before_request
+def _kick_refresh():
+    ensure_started()
+
 
 if __name__ == "__main__":
+    ensure_started()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
