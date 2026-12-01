@@ -1,0 +1,6 @@
+flask>=3.0
+yfinance>=0.2.54
+pandas>=2.0
+lxml>=5.0
+requests>=2.31
+vaderSentiment>=3.3.2

@@ -1,0 +1,226 @@
+"""
+S&P 500 sentiment board.
+
+Every 15 minutes this server:
+  1. loads the S&P 500 constituents,
+  2. pulls recent prices from Yahoo Finance (yfinance) and scores price momentum,
+  3. pulls recent Yahoo Finance headlines per stock and scores them with VADER,
+  4. blends both into a score from -100 (most bearish) to +100 (most bullish),
+  5. serves the 10 highest (long) and 10 lowest (short) scores at /api/sentiment.
+"""
+import json
+import math
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from io import StringIO
+
+import pandas as pd
+import requests
+import yfinance as yf
+from flask import Flask, jsonify, send_from_directory
+from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+
+REFRESH_SECONDS = 15 * 60
+NEWS_WORKERS = 8            # parallel Yahoo news requests
+NEWS_HALF_LIFE_HOURS = 24   # older headlines count for less
+W_NEWS, W_MOMENTUM = 0.6, 0.4
+TOP_N = 10
+BASE = os.path.dirname(os.path.abspath(__file__))
+CACHE_FILE = os.path.join(BASE, "sp500_cache.json")
+
+app = Flask(__name__, static_folder="static")
+analyzer = SentimentIntensityAnalyzer()
+lock = threading.Lock()
+state = {"status": "loading", "updated_at": None, "next_update": None,
+         "long": [], "short": [], "market": None, "universe": 0, "with_news": 0, "error": None}
+
+
+# ---------- universe ----------
+def load_universe():
+    """Return {yahoo_ticker: company_name} for the S&P 500."""
+    try:
+        r = requests.get(
+            "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies",
+            headers={"User-Agent": "Mozilla/5.0 (sentiment-board)"}, timeout=20)
+        r.raise_for_status()
+        df = pd.read_html(StringIO(r.text))[0]
+        out = {s.replace(".", "-"): n for s, n in zip(df["Symbol"], df["Security"])}
+        with open(CACHE_FILE, "w") as f:
+            json.dump(out, f)
+        return out
+    except Exception as e:
+        print("Universe download failed, using cache:", e)
+        with open(CACHE_FILE) as f:
+            return json.load(f)
+
+
+# ---------- momentum ----------
+def momentum_scores(tickers):
+    """Return {ticker: dict(price, r1, r5, r20, mom)} using daily closes."""
+    data = yf.download(list(tickers), period="3mo", interval="1d", group_by="ticker",
+                       auto_adjust=True, threads=True, progress=False)
+    out = {}
+    for t in tickers:
+        try:
+            close = data[t]["Close"].dropna()
+            if len(close) < 21:
+                continue
+            p = float(close.iloc[-1])
+            r1 = p / float(close.iloc[-2]) - 1
+            r5 = p / float(close.iloc[-6]) - 1
+            r20 = p / float(close.iloc[-21]) - 1
+            raw = 0.5 * (r1 / 0.03) + 0.3 * (r5 / 0.06) + 0.2 * (r20 / 0.12)
+            out[t] = {"price": p, "r1": r1, "r5": r5, "r20": r20, "mom": math.tanh(raw)}
+        except Exception:
+            continue
+    return out
+
+
+# ---------- market (S&P 500 index) ----------
+def market_summary():
+    """S&P 500 index level, day change, 5-day return and ~3 months of closes."""
+    try:
+        data = yf.download("^GSPC", period="6mo", interval="1d", auto_adjust=True, progress=False)
+        close = data["Close"]
+        if isinstance(close, pd.DataFrame):
+            close = close.iloc[:, 0]
+        close = close.dropna().tail(66)
+        if len(close) < 6:
+            return None
+        last, prev = float(close.iloc[-1]), float(close.iloc[-2])
+        return {
+            "level": round(last, 2),
+            "change": round(last - prev, 2),
+            "change_pct": round((last / prev - 1) * 100, 2),
+            "r5": float(last / float(close.iloc[-6]) - 1),
+            "period_change_pct": round((last / float(close.iloc[0]) - 1) * 100, 2),
+            "high": round(float(close.max()), 2),
+            "low": round(float(close.min()), 2),
+            "as_of": close.index[-1].strftime("%Y-%m-%d"),
+            "dates": [d.strftime("%Y-%m-%d") for d in close.index],
+            "closes": [round(float(v), 2) for v in close],
+        }
+    except Exception as e:
+        print("Market summary failed:", e)
+        return None
+
+
+# ---------- news ----------
+def _parse_item(item):
+    c = item.get("content") or item
+    title = c.get("title") or ""
+    summary = c.get("summary") or c.get("description") or ""
+    ts = None
+    if c.get("pubDate"):
+        try:
+            ts = datetime.fromisoformat(c["pubDate"].replace("Z", "+00:00")).timestamp()
+        except Exception:
+            pass
+    if ts is None and item.get("providerPublishTime"):
+        ts = float(item["providerPublishTime"])
+    return title, summary, ts
+
+
+def news_score(ticker):
+    """Recency-weighted VADER score of recent headlines, in [-1, 1]."""
+    try:
+        items = yf.Ticker(ticker).news or []
+    except Exception:
+        return None
+    now = time.time()
+    num = den = 0.0
+    heads = []
+    for it in items:
+        title, summary, ts = _parse_item(it)
+        if not title:
+            continue
+        s = analyzer.polarity_scores(f"{title}. {summary}")["compound"]
+        age_h = max(0.0, (now - ts) / 3600) if ts else 48.0
+        w = 0.5 ** (age_h / NEWS_HALF_LIFE_HOURS)
+        num += w * s
+        den += w
+        heads.append((w, s, title))
+    if not heads:
+        return None
+    heads.sort(reverse=True)
+    return {"score": num / den if den else 0.0, "count": len(heads),
+            "headline": heads[0][2], "headline_score": heads[0][1]}
+
+
+# ---------- refresh ----------
+def refresh():
+    universe = load_universe()
+    tickers = list(universe)
+    mom = momentum_scores(tickers)
+    market = market_summary()
+    mkt_r5 = market["r5"] if market else None
+    with ThreadPoolExecutor(NEWS_WORKERS) as ex:
+        news = dict(zip(tickers, ex.map(news_score, tickers)))
+
+    rows = []
+    for t in tickers:
+        m = mom.get(t)
+        if not m:
+            continue
+        n = news.get(t)
+        if n:
+            composite = W_NEWS * n["score"] + W_MOMENTUM * m["mom"]
+        else:                       # no headlines: lower conviction
+            composite = 0.5 * W_MOMENTUM * m["mom"]
+        rows.append({
+            "ticker": t, "name": universe[t], "score": round(composite * 100, 1),
+            "price": round(m["price"], 2), "r1": round(m["r1"] * 100, 2),
+            "r5": round(m["r5"] * 100, 2),
+            "rel5": round((m["r5"] - mkt_r5) * 100, 2) if mkt_r5 is not None else None,
+            "news_score": round(n["score"] * 100, 1) if n else None,
+            "news_count": n["count"] if n else 0,
+            "headline": n["headline"] if n else None,
+        })
+    rows.sort(key=lambda r: r["score"], reverse=True)
+    now = time.time()
+    with lock:
+        state.update(
+            status="ok", error=None, universe=len(rows), market=market,
+            with_news=sum(1 for r in rows if r["news_count"]),
+            long=rows[:TOP_N], short=list(reversed(rows[-TOP_N:])),
+            updated_at=datetime.fromtimestamp(now, timezone.utc).isoformat(),
+            next_update=datetime.fromtimestamp(now + REFRESH_SECONDS, timezone.utc).isoformat())
+
+
+def loop():
+    while True:
+        started = time.time()
+        try:
+            refresh()
+            print("Refreshed", datetime.now().isoformat(timespec="seconds"))
+        except Exception as e:
+            print("Refresh failed:", e)
+            with lock:
+                state["error"] = str(e)
+                if state["status"] == "loading":
+                    state["status"] = "error"
+                state["next_update"] = datetime.fromtimestamp(
+                    time.time() + 60, timezone.utc).isoformat()
+            time.sleep(60)
+            continue
+        time.sleep(max(5, REFRESH_SECONDS - (time.time() - started)))
+
+
+@app.route("/api/sentiment")
+def api():
+    with lock:
+        return jsonify(state)
+
+
+@app.route("/")
+def index():
+    return send_from_directory(app.static_folder, "index.html")
+
+
+threading.Thread(target=loop, daemon=True).start()   # also runs under gunicorn
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
