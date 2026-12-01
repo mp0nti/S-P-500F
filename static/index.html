@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>S&amp;P 500 Sentiment Board</title>
+<style>
+:root{
+  --paper:#EDEFF1; --card:#FBFBFA; --ink:#16212B; --muted:#5E6B77; --rule:#D3D8DD;
+  --long:#0E6B5C; --short:#B23A2E; --long-bg:#DDEDE8; --short-bg:#F4DFDC;
+  --serif:"Iowan Old Style","Palatino Linotype",Georgia,serif;
+  --sans:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+@media (prefers-color-scheme:dark){
+  :root{--paper:#14191E; --card:#1C232A; --ink:#E7ECF0; --muted:#97A3AD; --rule:#2D373F;
+        --long:#4FC1A6; --short:#F08A7C; --long-bg:#183A33; --short-bg:#442421;}
+}
+*{box-sizing:border-box}
+[hidden]{display:none !important}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.45 var(--sans);font-variant-numeric:tabular-nums}
+.wrap{max-width:1180px;margin:0 auto;padding:36px 20px 60px}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:end;gap:16px;margin-bottom:28px}
+h1{font:600 34px/1.1 var(--serif);margin:0 0 6px;letter-spacing:-.01em}
+.sub{color:var(--muted);max-width:56ch;margin:0}
+.clock{text-align:right;color:var(--muted);font-size:14px}
+.clock strong{display:block;color:var(--ink);font:600 22px var(--serif)}
+.market{background:var(--card);border:1px solid var(--rule);border-radius:6px;padding:16px 18px;margin-bottom:24px;display:grid;grid-template-columns:auto 1fr;gap:8px 28px;align-items:center}
+@media(max-width:700px){.market{grid-template-columns:1fr}}
+.market .lvl{font:600 30px var(--serif)}
+.market .chg{font-size:15px;font-weight:600}
+.market .lbl{color:var(--muted);font-size:13px}
+.market .stats{display:flex;flex-wrap:wrap;gap:2px 16px;color:var(--muted);font-size:13px;margin-top:4px}
+.chart{width:100%;height:90px;display:block}
+.chart .line{fill:none;stroke-width:2;stroke-linejoin:round}
+.chart .area{opacity:.12}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+@media(max-width:860px){.cols{grid-template-columns:1fr}}
+.col h2{font:600 22px var(--serif);margin:0 0 4px;padding-bottom:8px;border-bottom:3px solid}
+.col.long h2{color:var(--long);border-color:var(--long)}
+.col.short h2{color:var(--short);border-color:var(--short)}
+.col .hint{color:var(--muted);font-size:13px;margin:6px 0 12px}
+ol{list-style:none;margin:0;padding:0}
+li{background:var(--card);border:1px solid var(--rule);border-radius:6px;padding:12px 14px;margin-bottom:8px}
+.top{display:flex;align-items:baseline;gap:10px}
+.tick{font-weight:700;font-size:17px;min-width:56px}
+.name{color:var(--muted);flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.score{font-weight:700;font-size:17px}
+.long .score{color:var(--long)} .short .score{color:var(--short)}
+.meter{position:relative;height:8px;background:var(--rule);border-radius:4px;margin:9px 0 8px}
+.meter::after{content:"";position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:var(--muted)}
+.fill{position:absolute;top:0;bottom:0;border-radius:4px}
+.long .fill{left:50%;background:var(--long)} .short .fill{right:50%;background:var(--short)}
+.meta{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:13px;color:var(--muted)}
+.up{color:var(--long)} .down{color:var(--short)}
+.head{font-size:13px;margin-top:6px;color:var(--ink);opacity:.85}
+.state{padding:40px 0;color:var(--muted)}
+footer{margin-top:30px;color:var(--muted);font-size:13px;max-width:80ch}
+:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>S&amp;P 500 sentiment board</h1>
+      <p class="sub">Each stock is scored from −100 to +100 by blending Yahoo Finance headline tone with recent price momentum. The ten highest are long candidates; the ten lowest are short candidates.</p>
+    </div>
+    <div class="clock"><strong id="countdown">–</strong><span id="updated">Waiting for first scan…</span></div>
+  </header>
+  <section class="market" id="market" hidden aria-label="S&P 500 index">
+    <div>
+      <div class="lbl">S&amp;P 500 index</div>
+      <div class="lvl" id="m-level"></div>
+      <div class="chg" id="m-chg"></div>
+      <div class="stats" id="m-stats"></div>
+    </div>
+    <svg class="chart" id="m-chart" viewBox="0 0 600 90" preserveAspectRatio="none" role="img" aria-label="S&P 500 closing prices, last 3 months"></svg>
+  </section>
+  <div id="msg" class="state">Scoring 500 stocks. The first scan takes a few minutes.</div>
+  <div id="note" class="state" hidden></div>
+  <div class="cols" id="cols" hidden>
+    <section class="col long"><h2>Top 10 long</h2><p class="hint">Most positive combined sentiment</p><ol id="long"></ol></section>
+    <section class="col short"><h2>Top 10 short</h2><p class="hint">Most negative combined sentiment</p><ol id="short"></ol></section>
+  </div>
+  <footer id="foot" hidden></footer>
+</div>
+<script>
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const pct = v => `<span class="${v >= 0 ? "up" : "down"}">${v >= 0 ? "+" : ""}${v.toFixed(2)}%</span>`;
+let nextUpdate = null;
+
+function card(r) {
+  const w = Math.min(50, Math.abs(r.score) / 2);
+  return `<li>
+    <div class="top"><span class="tick">${esc(r.ticker)}</span><span class="name">${esc(r.name)}</span>
+      <span class="score">${r.score > 0 ? "+" : ""}${r.score.toFixed(1)}</span></div>
+    <div class="meter"><div class="fill" style="width:${w}%"></div></div>
+    <div class="meta"><span>$${r.price.toFixed(2)}</span><span>Today ${pct(r.r1)}</span><span>5 days ${pct(r.r5)}</span>${r.rel5 != null ? `<span>vs index ${pct(r.rel5)}</span>` : ""}
+      <span>${r.news_count ? `News ${r.news_score > 0 ? "+" : ""}${r.news_score} (${r.news_count} stories)` : "No recent news"}</span></div>
+    ${r.headline ? `<div class="head">${esc(r.headline)}</div>` : ""}
+  </li>`;
+}
+
+function renderMarket(m) {
+  const box = document.getElementById("market");
+  if (!m) { box.hidden = true; return; }
+  box.hidden = false;
+  const up = m.change >= 0, cls = up ? "up" : "down";
+  document.getElementById("m-level").textContent = m.level.toLocaleString(undefined, {minimumFractionDigits: 2});
+  document.getElementById("m-chg").innerHTML = `<span class="${cls}">${up ? "+" : ""}${m.change.toFixed(2)} (${up ? "+" : ""}${m.change_pct.toFixed(2)}%)</span> <span class="lbl">latest close, ${esc(m.as_of)}</span>`;
+  document.getElementById("m-stats").innerHTML =
+    `<span>3 months ${pct(m.period_change_pct)}</span><span>High ${m.high.toLocaleString()}</span><span>Low ${m.low.toLocaleString()}</span>`;
+  const c = m.closes, mn = Math.min(...c), mx = Math.max(...c), pad = (mx - mn) * 0.1 || 1;
+  const x = i => (i / (c.length - 1)) * 600, y = v => 86 - ((v - mn + pad) / (mx - mn + 2 * pad)) * 82;
+  const pts = c.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  const col = m.period_change_pct >= 0 ? "var(--long)" : "var(--short)";
+  document.getElementById("m-chart").innerHTML =
+    `<polygon class="area" fill="${col}" points="0,90 ${pts} 600,90"/><polyline class="line" stroke="${col}" vector-effect="non-scaling-stroke" points="${pts}"/>`;
+}
+
+async function load() {
+  try {
+    const d = await (await fetch("/api/sentiment")).json();
+    nextUpdate = d.next_update ? new Date(d.next_update) : null;
+    if (d.status !== "ok") {
+      document.getElementById("msg").textContent = d.error
+        ? "The last scan failed: " + d.error + ". Retrying shortly."
+        : (d.stage || "Starting up") + ". The first scan takes a few minutes.";
+      return;
+    }
+    renderMarket(d.market);
+    const note = document.getElementById("note");
+    note.hidden = !d.partial;
+    note.textContent = d.partial ? "Preliminary results from price momentum only. " + (d.stage || "") + ". Headline scores will be added when this finishes." : "";
+    document.getElementById("msg").hidden = true;
+    document.getElementById("cols").hidden = false;
+    document.getElementById("long").innerHTML = d.long.map(card).join("");
+    document.getElementById("short").innerHTML = d.short.map(card).join("");
+    document.getElementById("updated").textContent = "Updated " + new Date(d.updated_at).toLocaleTimeString();
+    const f = document.getElementById("foot"); f.hidden = false;
+    f.textContent = `${d.universe} stocks scored, ${d.with_news} with recent headlines. Score = 60% headline tone (recent stories count more) + 40% price momentum (1, 5 and 20 day returns). Stocks without news get a reduced score. “vs index” is the stock's 5-day return minus the S&P 500's. Data from Yahoo Finance; this is not investment advice.`;
+  } catch (e) {
+    document.getElementById("msg").textContent = "Can't reach the server. Retrying…";
+  }
+}
+function tick() {
+  const el = document.getElementById("countdown");
+  if (!nextUpdate) { el.textContent = "–"; return; }
+  const s = Math.max(0, Math.round((nextUpdate - Date.now()) / 1000));
+  el.textContent = `Next scan in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+load(); setInterval(load, 30000); setInterval(tick, 1000);
+</script>
+</body>
+</html>
